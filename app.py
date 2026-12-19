@@ -655,6 +655,57 @@ def verificar_password_usuario(usuario_actual, password_ingresado):
         pass
     return False
 
+def registrar_auditoria_eliminacion(cursor, modulo, registro_id, detalle_registro, motivo="", datos_respaldo=None, usuario="", nombre_usuario="", rol_usuario=""):
+    """
+    Registra de forma permanente en la base de datos cada eliminación realizada por cualquier usuario,
+    guardando usuario, rol, fecha/hora, motivo y copia JSON íntegra del registro original para auditoría.
+    """
+    import json
+    fecha_hora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    usr_login = str(usuario or "").strip()
+    nom_usr = str(nombre_usuario or usr_login or "Desconocido").strip()
+    rol_u = str(rol_usuario or "").strip()
+    motivo_clean = str(motivo or "").strip() or "Sin motivo especificado"
+    if isinstance(datos_respaldo, dict):
+        respaldo_json = json.dumps(datos_respaldo, ensure_ascii=False, default=str)
+    elif datos_respaldo is not None:
+        respaldo_json = str(datos_respaldo)
+    else:
+        respaldo_json = "{}"
+    cursor.execute("""
+    INSERT INTO auditoria_eliminaciones (
+        FechaHora, Usuario, NombreUsuario, RolUsuario, Modulo, RegistroID, DetalleRegistro, Motivo, DatosRespaldo
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """, (
+        fecha_hora, usr_login, nom_usr, rol_u, str(modulo), int(registro_id or 0),
+        str(detalle_registro), motivo_clean, respaldo_json
+    ))
+
+def buscar_duplicado_hidrocarburo(fecha_str, producto, movimiento, cantidad, destino):
+    """
+    Busca si ya existe un movimiento idéntico (misma Fecha, Producto, Movimiento, Cantidad y Destino)
+    para alertar al usuario antes de duplicar una carga por error.
+    """
+    try:
+        conn_dup = get_connection()
+        cur_dup = conn_dup.cursor()
+        cur_dup.execute("""
+        SELECT id, FechaCreacion, CreadoPor, Operario, Proveedor, Nro_Factura, Observaciones
+        FROM hidrocarburos
+        WHERE Fecha = ?
+          AND Producto = ?
+          AND Movimiento = ?
+          AND abs(Cantidad - ?) < 0.01
+          AND Destino = ?
+        ORDER BY id DESC
+        LIMIT 3
+        """, (str(fecha_str), str(producto), str(movimiento), float(cantidad), str(destino)))
+        rows = cur_dup.fetchall()
+        conn_dup.close()
+        return rows
+    except Exception:
+        return []
+
 def init_db():
     conn = get_connection()
     cursor = conn.cursor()
@@ -764,6 +815,21 @@ def init_db():
         Rol TEXT,
         Puesto TEXT,
         Nombre TEXT
+    )
+    """)
+
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS auditoria_eliminaciones (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        FechaHora TEXT,
+        Usuario TEXT,
+        NombreUsuario TEXT,
+        RolUsuario TEXT,
+        Modulo TEXT,
+        RegistroID INTEGER,
+        DetalleRegistro TEXT,
+        Motivo TEXT,
+        DatosRespaldo TEXT
     )
     """)
     
@@ -894,6 +960,7 @@ def init_db():
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_stock_producto ON stock(Producto)")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_controles_fecha ON controles_diarios(Fecha)")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_planificacion_maquina ON planificacion(Maquina)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_aud_elim_fecha ON auditoria_eliminaciones(FechaHora)")
 
     # Reclasificación automática e idempotente de cargas de combustible ingresadas por error en Mantenimiento (QR 'Stock Central Gas-Oil')
     cursor.execute("""
@@ -1383,9 +1450,21 @@ def mostrar_detalle_independiente(detail_id):
                     else:
                         conn = get_connection()
                         cursor = conn.cursor()
+                        det_elim_m = f"OT #{detail_id} ({registro['Fecha']}) - {registro['Maquina']} | {registro['Tipo']} | Técnico: {registro['Operario']} | Detalle: {registro['Detalle']}"
+                        registrar_auditoria_eliminacion(
+                            cursor,
+                            modulo="🔧 Intervenciones (OT)",
+                            registro_id=detail_id,
+                            detalle_registro=det_elim_m,
+                            motivo="Eliminado desde Ficha de Mantenimiento",
+                            datos_respaldo=dict(registro),
+                            usuario=usr_act,
+                            nombre_usuario=st.session_state.get("nombre_completo", usr_act),
+                            rol_usuario=st.session_state.get("rol", "")
+                        )
                         cursor.execute("DELETE FROM mantenimientos WHERE id = ?", (detail_id,))
                         guardar_cambios_db(conn)
-                        st.success("¡Registro eliminado con éxito!")
+                        st.success("¡Registro eliminado con éxito y asentado en el Historial de Auditoría!")
                         st.query_params.clear()
                         st.rerun()
 
@@ -1524,16 +1603,36 @@ def mostrar_ficha_checklist_independiente(chk_id):
             
     st.markdown("<div style='height:20px;'></div>", unsafe_allow_html=True)
     with st.expander("🗑️ Zona de Peligro - Eliminar Control Diario"):
-        st.warning("⚠️ Esta acción es irreversible y eliminará permanentemente este reporte de la base de datos.")
+        st.warning("⚠️ Esta acción es irreversible. Quedará registrada con tu usuario y horario en el Historial de Auditoría.")
+        motivo_del_chk = st.text_input("Motivo de eliminación (obligatorio):", placeholder="Ej: Control cargado por error / duplicado", key=f"mot_del_chk_{chk_id}").strip()
+        pass_del_chk = st.text_input("🔑 Ingresa tu contraseña para confirmar:", type="password", key=f"pass_del_chk_{chk_id}")
         confirmar_eliminar = st.button("🗑️ Confirmar Eliminación Permanente", key=f"del_chk_{chk_id}", use_container_width=True)
         if confirmar_eliminar:
-            conn = get_connection()
-            cursor = conn.cursor()
-            cursor.execute("DELETE FROM controles_diarios WHERE id = ?", (chk_id,))
-            guardar_cambios_db(conn)
-            st.success("¡Control Diario eliminado con éxito!")
-            st.query_params.clear()
-            st.rerun()
+            usr_act_chk = st.session_state.get("usuario", "")
+            if not motivo_del_chk:
+                st.error("⚠️ Por favor indica el motivo de la eliminación.")
+            elif not verificar_password_usuario(usr_act_chk, pass_del_chk):
+                st.error("🔒 Contraseña incorrecta o no ingresada. No se eliminó el registro.")
+            else:
+                conn = get_connection()
+                cursor = conn.cursor()
+                det_elim_c = f"Check-List #{chk_id} ({registro['Fecha']}) - {registro['Maquina']} | Técnico: {registro['Tecnico']} | Depósito: {registro['Deposito']}"
+                registrar_auditoria_eliminacion(
+                    cursor,
+                    modulo="📋 Control Diario (Check-List)",
+                    registro_id=chk_id,
+                    detalle_registro=det_elim_c,
+                    motivo=motivo_del_chk,
+                    datos_respaldo=dict(registro),
+                    usuario=usr_act_chk,
+                    nombre_usuario=st.session_state.get("nombre_completo", usr_act_chk),
+                    rol_usuario=st.session_state.get("rol", "")
+                )
+                cursor.execute("DELETE FROM controles_diarios WHERE id = ?", (chk_id,))
+                guardar_cambios_db(conn)
+                st.success("¡Control Diario eliminado con éxito y registrado en Auditoría!")
+                st.query_params.clear()
+                st.rerun()
 
 def mostrar_registro_rapido_qr(maquina_qr, incluir_tab_combustible=True):
     if incluir_tab_combustible:
@@ -1778,24 +1877,73 @@ def mostrar_registro_hidro_qr(prod_pre=None, mov_pre=None, dest_pre=None, titulo
             elif cantidad <= 0:
                 st.error("⚠️ Por favor ingresa una cantidad de litros mayor a 0.")
             else:
+                dups_qr = buscar_duplicado_hidrocarburo(fecha_mov.strftime("%Y-%m-%d"), producto, movimiento, cantidad, destino)
+                if dups_qr:
+                    st.session_state[f"qr_dup_pending_{key_suffix}"] = {
+                        "fecha": fecha_mov.strftime("%Y-%m-%d"),
+                        "producto": producto,
+                        "movimiento": movimiento,
+                        "cantidad": float(cantidad),
+                        "destino": destino,
+                        "operario": operario,
+                        "obs": obs_qr,
+                        "prov": prov_qr,
+                        "existentes": dups_qr,
+                    }
+                    st.rerun()
+                else:
+                    conn = get_connection()
+                    cursor = conn.cursor()
+                    fecha_creacion_hd = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    usr_hd = st.session_state.get("nombre_completo", st.session_state.get("usuario", "Desconocido"))
+                    hist_hd = f"{fecha_creacion_hd} - Registrado por usuario: {usr_hd} (Vía QR)"
+                    est_val = "Pendiente Factura" if movimiento == "Ingreso" else "Validado"
+                    prov_final_qr = prov_qr if movimiento == "Ingreso" else ""
+                    cursor.execute("""
+                    INSERT INTO hidrocarburos (Fecha, Producto, Movimiento, Cantidad, Destino, Operario, FechaCreacion, HistorialModificaciones, CreadoPor, Proveedor, Nro_Factura, Importe, Estado_Validacion, Fecha_Validacion, Validado_Por, Observaciones)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """, (fecha_mov.strftime("%Y-%m-%d"), producto, movimiento, cantidad, destino, operario, fecha_creacion_hd, hist_hd, usr_hd, prov_final_qr, "", 0.0, est_val, "", "", obs_qr))
+                    guardar_cambios_db(conn)
+                    if movimiento == "Ingreso":
+                        st.success("🎉 ¡Ingreso de Hidrocarburos guardado con éxito en el Balance de Stock! Se notificó a Administración para la vinculación de la factura/remito.")
+                    else:
+                        st.success("🎉 ¡Egreso de Hidrocarburos guardado con éxito en el Balance de Stock!")
+                    st.balloons()
+                    st.info("Ya puede continuar cargando o cerrar la ventana en su teléfono.")
+
+    dup_qr_key = f"qr_dup_pending_{key_suffix}"
+    if st.session_state.get(dup_qr_key):
+        dp_q = st.session_state[dup_qr_key]
+        with st.container(border=True):
+            st.warning(
+                f"⚠️ **¡Posible registro duplicado detectado!** Ya existe una carga idéntica para el **{formatear_fecha_visible(dp_q['fecha'])}**: "
+                f"**{dp_q['movimiento']} de {dp_q['cantidad']:,.1f} Lts de {dp_q['producto']}** hacia **{dp_q['destino']}**."
+            )
+            for ex in dp_q["existentes"]:
+                ex_id, ex_fcrea, ex_cpor, ex_op, ex_prov, ex_fact, ex_obs = ex
+                obs_txt = f" | Obs: {ex_obs}" if ex_obs else ""
+                st.caption(f"• Registro existente **#{ex_id}** — Cargado por **{ex_cpor}** el {formatear_fecha_hora_visible(ex_fcrea)}{obs_txt}")
+            cq_d1, cq_d2 = st.columns(2)
+            if cq_d1.button("❌ Cancelar (Ya estaba cargado)", key=f"btn_cancel_dup_{key_suffix}", use_container_width=True):
+                st.session_state[dup_qr_key] = None
+                st.info("Carga cancelada. No se generó ningún duplicado.")
+                st.rerun()
+            if cq_d2.button("✅ Guardar igual (Son 2 cargas distintas)", key=f"btn_force_dup_{key_suffix}", use_container_width=True):
                 conn = get_connection()
                 cursor = conn.cursor()
                 fecha_creacion_hd = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 usr_hd = st.session_state.get("nombre_completo", st.session_state.get("usuario", "Desconocido"))
-                hist_hd = f"{fecha_creacion_hd} - Registrado por usuario: {usr_hd} (Vía QR)"
-                est_val = "Pendiente Factura" if movimiento == "Ingreso" else "Validado"
-                prov_final_qr = prov_qr if movimiento == "Ingreso" else ""
+                hist_hd = f"{fecha_creacion_hd} - Registrado por usuario: {usr_hd} (Vía QR - Confirmado ante aviso de duplicado)"
+                est_val = "Pendiente Factura" if dp_q["movimiento"] == "Ingreso" else "Validado"
+                prov_final_qr = dp_q["prov"] if dp_q["movimiento"] == "Ingreso" else ""
                 cursor.execute("""
                 INSERT INTO hidrocarburos (Fecha, Producto, Movimiento, Cantidad, Destino, Operario, FechaCreacion, HistorialModificaciones, CreadoPor, Proveedor, Nro_Factura, Importe, Estado_Validacion, Fecha_Validacion, Validado_Por, Observaciones)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """, (fecha_mov.strftime("%Y-%m-%d"), producto, movimiento, cantidad, destino, operario, fecha_creacion_hd, hist_hd, usr_hd, prov_final_qr, "", 0.0, est_val, "", "", obs_qr))
+                """, (dp_q["fecha"], dp_q["producto"], dp_q["movimiento"], dp_q["cantidad"], dp_q["destino"], dp_q["operario"], fecha_creacion_hd, hist_hd, usr_hd, prov_final_qr, "", 0.0, est_val, "", "", dp_q["obs"]))
                 guardar_cambios_db(conn)
-                if movimiento == "Ingreso":
-                    st.success("🎉 ¡Ingreso de Hidrocarburos guardado con éxito en el Balance de Stock! Se notificó a Administración para la vinculación de la factura/remito.")
-                else:
-                    st.success("🎉 ¡Egreso de Hidrocarburos guardado con éxito en el Balance de Stock!")
-                st.balloons()
-                st.info("Ya puede continuar cargando o cerrar la ventana en su teléfono.")
+                st.session_state[dup_qr_key] = None
+                st.success("🎉 ¡Movimiento registrado con éxito en el Balance de Stock!")
+                st.rerun()
 
 # --- EVALUAR PARÁMETROS DE QUERY (ARRANQUE DE FICHA O REGISTRO QR) ---
 query_params = st.query_params
@@ -3024,9 +3172,21 @@ elif menu == "📋 Reporte Movimientos Stock":
                         else:
                             conn = get_connection()
                             cursor = conn.cursor()
+                            det_elim_s = f"Stock #{db_id} ({row['Fecha']}) - {row['Movimiento']} de {row['Cantidad']} u. de '{row['Producto']}' en {row['Destino']}"
+                            registrar_auditoria_eliminacion(
+                                cursor,
+                                modulo="📦 Stock (Repuestos)",
+                                registro_id=db_id,
+                                detalle_registro=det_elim_s,
+                                motivo="Eliminado desde Reporte Movimientos Stock",
+                                datos_respaldo=dict(row),
+                                usuario=usr_act,
+                                nombre_usuario=st.session_state.get("nombre_completo", usr_act),
+                                rol_usuario=st.session_state.get("rol", "")
+                            )
                             cursor.execute("DELETE FROM stock WHERE id = ?", (db_id,))
                             guardar_cambios_db(conn)
-                            st.success("¡Registro de stock eliminado con éxito!")
+                            st.success("¡Registro de stock eliminado con éxito y asentado en el Historial de Auditoría!")
                             st.rerun()
         else:
             # Sanitizar strings para que jamás se genere un badge nulo en Streamlit
@@ -3094,30 +3254,95 @@ elif menu == "⛽ Gestión de Combustibles & Lubricantes":
             elif cant_h <= 0:
                 st.error("⚠️ Por favor ingresa una cantidad de litros mayor a 0.")
             else:
+                fecha_str_h = fecha_h.strftime("%Y-%m-%d")
+                dups_h = buscar_duplicado_hidrocarburo(fecha_str_h, prod_h, t_m, cant_h, dest_h)
+                if dups_h:
+                    st.session_state["hidro_dup_pending"] = {
+                        "fecha": fecha_str_h,
+                        "prod": prod_h,
+                        "mov": t_m,
+                        "cant": float(cant_h),
+                        "dest": dest_h,
+                        "oper": oper_h,
+                        "obs": obs_h,
+                        "prov": prov_h,
+                        "fact": nro_fact_h,
+                        "imp": float(imp_h),
+                        "existentes": dups_h,
+                    }
+                    st.rerun()
+                else:
+                    conn = get_connection()
+                    cursor = conn.cursor()
+                    fecha_creacion_hd = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    usr_hd = st.session_state.get("nombre_completo", st.session_state.get("usuario", "Desconocido"))
+                    hist_hd = f"{fecha_creacion_hd} - Registrado por usuario: {usr_hd}"
+                    if obs_h:
+                        hist_hd += f" | Obs: {obs_h}"
+                    
+                    est_val = "Validado" if (t_m != "Ingreso" or nro_fact_h != "") else "Pendiente Factura"
+                    f_val = fecha_creacion_hd if est_val == "Validado" else ""
+                    u_val = usr_hd if est_val == "Validado" else ""
+
+                    cursor.execute("""
+                    INSERT INTO hidrocarburos (Fecha, Producto, Movimiento, Cantidad, Destino, Operario, FechaCreacion, HistorialModificaciones, CreadoPor, Proveedor, Nro_Factura, Importe, Estado_Validacion, Fecha_Validacion, Validado_Por, Observaciones)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """, (fecha_str_h, prod_h, t_m, cant_h, dest_h, oper_h, fecha_creacion_hd, hist_hd, usr_hd, prov_h, nro_fact_h, imp_h, est_val, f_val, u_val, obs_h))
+                    guardar_cambios_db(conn)
+                    st.session_state["hidro_dup_pending"] = None
+                    st.session_state["hidro_form_counter"] += 1
+                    if t_m == "Ingreso" and est_val == "Pendiente Factura":
+                        st.session_state["hidro_success_msg"] = f"🎉 ¡Ingreso de '{prod_h}' ({cant_h:,.0f} Litros) registrado! Se generó la alerta de 'Pendiente Factura' para Administración."
+                    elif dest_h == "OTROS":
+                        st.session_state["hidro_success_msg"] = f"🎉 ¡Salida de '{prod_h}' ({cant_h:,.0f} Litros) con destino OTROS ({obs_h}) registrada y descontada del stock con éxito!"
+                    else:
+                        st.session_state["hidro_success_msg"] = f"🎉 ¡Movimiento de '{prod_h}' ({cant_h:,.0f} Litros) registrado con éxito! El panel se ha limpiado para la próxima carga."
+                    st.rerun()
+
+    if st.session_state.get("hidro_dup_pending"):
+        dp_h = st.session_state["hidro_dup_pending"]
+        with st.container(border=True):
+            st.warning(
+                f"⚠️ **¡Alerta de Posible Registro Duplicado!** Ya existe una carga idéntica para el **{formatear_fecha_visible(dp_h['fecha'])}**: "
+                f"**{dp_h['mov']} de {dp_h['cant']:,.1f} Litros de {dp_h['prod']}** con destino **{dp_h['dest']}**."
+            )
+            for ex in dp_h["existentes"]:
+                ex_id, ex_fcrea, ex_cpor, ex_op, ex_prov, ex_fact, ex_obs = ex
+                extras = []
+                if ex_prov:
+                    extras.append(f"Prov: {ex_prov}")
+                if ex_fact:
+                    extras.append(f"Fact: {ex_fact}")
+                if ex_obs:
+                    extras.append(f"Obs: {ex_obs}")
+                extra_txt = " | " + " · ".join(extras) if extras else ""
+                st.caption(f"• Registro existente **ID #{ex_id}** — Cargado por **{ex_cpor}** el {formatear_fecha_hora_visible(ex_fcrea)}{extra_txt}")
+
+            cd_b1, cd_b2 = st.columns(2)
+            if cd_b1.button("❌ Cancelar carga (Ya estaba cargado)", key="btn_cancel_dup_pc", use_container_width=True):
+                st.session_state["hidro_dup_pending"] = None
+                st.session_state["hidro_form_counter"] += 1
+                st.info("Carga cancelada. No se guardó ningún registro duplicado.")
+                st.rerun()
+            if cd_b2.button("✅ Guardar igualmente (Son 2 cargas distintas)", key="btn_force_dup_pc", use_container_width=True):
                 conn = get_connection()
                 cursor = conn.cursor()
                 fecha_creacion_hd = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 usr_hd = st.session_state.get("nombre_completo", st.session_state.get("usuario", "Desconocido"))
-                hist_hd = f"{fecha_creacion_hd} - Registrado por usuario: {usr_hd}"
-                if obs_h:
-                    hist_hd += f" | Obs: {obs_h}"
-                
-                est_val = "Validado" if (t_m != "Ingreso" or nro_fact_h != "") else "Pendiente Factura"
+                hist_hd = f"{fecha_creacion_hd} - Registrado por usuario: {usr_hd} (Confirmado ante aviso de posible duplicado)"
+                if dp_h["obs"]:
+                    hist_hd += f" | Obs: {dp_h['obs']}"
+                est_val = "Validado" if (dp_h["mov"] != "Ingreso" or dp_h["fact"] != "") else "Pendiente Factura"
                 f_val = fecha_creacion_hd if est_val == "Validado" else ""
                 u_val = usr_hd if est_val == "Validado" else ""
-
                 cursor.execute("""
                 INSERT INTO hidrocarburos (Fecha, Producto, Movimiento, Cantidad, Destino, Operario, FechaCreacion, HistorialModificaciones, CreadoPor, Proveedor, Nro_Factura, Importe, Estado_Validacion, Fecha_Validacion, Validado_Por, Observaciones)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """, (fecha_h.strftime("%Y-%m-%d"), prod_h, t_m, cant_h, dest_h, oper_h, fecha_creacion_hd, hist_hd, usr_hd, prov_h, nro_fact_h, imp_h, est_val, f_val, u_val, obs_h))
+                """, (dp_h["fecha"], dp_h["prod"], dp_h["mov"], dp_h["cant"], dp_h["dest"], dp_h["oper"], fecha_creacion_hd, hist_hd, usr_hd, dp_h["prov"], dp_h["fact"], dp_h["imp"], est_val, f_val, u_val, dp_h["obs"]))
                 guardar_cambios_db(conn)
+                st.session_state["hidro_dup_pending"] = None
                 st.session_state["hidro_form_counter"] += 1
-                if t_m == "Ingreso" and est_val == "Pendiente Factura":
-                    st.session_state["hidro_success_msg"] = f"🎉 ¡Ingreso de '{prod_h}' ({cant_h:,.0f} Litros) registrado! Se generó la alerta de 'Pendiente Factura' para Administración."
-                elif dest_h == "OTROS":
-                    st.session_state["hidro_success_msg"] = f"🎉 ¡Salida de '{prod_h}' ({cant_h:,.0f} Litros) con destino OTROS ({obs_h}) registrada y descontada del stock con éxito!"
-                else:
-                    st.session_state["hidro_success_msg"] = f"🎉 ¡Movimiento de '{prod_h}' ({cant_h:,.0f} Litros) registrado con éxito! El panel se ha limpiado para la próxima carga."
+                st.session_state["hidro_success_msg"] = f"🎉 ¡Movimiento de '{dp_h['prod']}' ({dp_h['cant']:,.0f} Litros) registrado con éxito!"
                 st.rerun()
 
 # --- 7. BALANCES & REPORTES DE HIDROCARBUROS ---
@@ -3341,24 +3566,51 @@ elif menu == "📋 Balances & Reportes de Hidrocarburos":
                 cerrar_modal_hidro_cb()
                 st.rerun()
 
-        # Opción de eliminación restringida para administradores
-        rol_usr = st.session_state.get("rol", "")
-        if rol_usr == "Administrador":
-            with st.expander("🗑️ Eliminar este registro (Solo Administrador)"):
-                st.warning("⚠️ Esta acción es irreversible. Se eliminará el movimiento de la base de datos.")
-                pass_del = st.text_input("Ingresa tu contraseña para confirmar eliminación:", type="password", key=f"del_pass_modal_{id_a_mostrar}")
-                if st.button("Confirmar Eliminación Definitiva", key=f"btn_confirm_del_modal_{id_a_mostrar}", type="secondary"):
-                    usr_act = st.session_state.get("usuario", "")
-                    if not verificar_password_usuario(usr_act, pass_del):
-                        st.error("🔒 Contraseña incorrecta. No se eliminó el registro.")
-                    else:
-                        conn_del = get_connection()
-                        cur_del = conn_del.cursor()
-                        cur_del.execute("DELETE FROM hidrocarburos WHERE id = ?", (id_a_mostrar,))
-                        guardar_cambios_db(conn_del)
-                        cerrar_modal_hidro_cb()
-                        st.success("Registro eliminado con éxito.")
-                        st.rerun()
+        # Opción de eliminación habilitada para usuarios con confirmación de contraseña, motivo y trazabilidad en Auditoría
+        with st.expander("🗑️ Eliminar este registro (Ej: carga duplicada o errónea)"):
+            st.warning("⚠️ Esta acción eliminará el movimiento del Balance de Stock. **Cada eliminación queda registrada de forma permanente en el Historial de Auditoría** con tu usuario, fecha, hora, motivo y copia completa de los datos eliminados.")
+            motivo_del = st.text_input(
+                "📝 Motivo de la eliminación (obligatorio):",
+                placeholder="Ej: Registro cargado duplicado, error de fecha o cantidad...",
+                key=f"del_motivo_modal_{id_a_mostrar}"
+            ).strip()
+            pass_del = st.text_input(
+                "🔑 Ingresa tu contraseña para confirmar eliminación:",
+                type="password",
+                key=f"del_pass_modal_{id_a_mostrar}"
+            )
+            if st.button("🗑️ Confirmar Eliminación Definitiva", key=f"btn_confirm_del_modal_{id_a_mostrar}", type="secondary", use_container_width=True):
+                usr_act = st.session_state.get("usuario", "")
+                if not motivo_del:
+                    st.error("⚠️ Por favor indica el motivo de la eliminación para que quede asentado en el historial de auditoría.")
+                elif not verificar_password_usuario(usr_act, pass_del):
+                    st.error("🔒 Contraseña incorrecta o no ingresada. No se eliminó el registro.")
+                else:
+                    conn_del = get_connection()
+                    cur_del = conn_del.cursor()
+                    obs_del_txt = f" | Obs: {obs_vis}" if obs_vis else ""
+                    fact_del_txt = f" | Prov: {prov_vis} | Fact: {fact_vis}" if (prov_vis or fact_vis) else ""
+                    det_elim_h = (
+                        f"Hidro #{id_a_mostrar} ({formatear_fecha_visible(r_d['Fecha'])}) - "
+                        f"{r_d['Movimiento']} de {float(r_d['Cantidad']):,.1f} Lts de {r_d['Producto']} "
+                        f"-> {r_d['Destino']}{obs_del_txt}{fact_del_txt} (Cargado originalmente por {creador_vis})"
+                    )
+                    registrar_auditoria_eliminacion(
+                        cur_del,
+                        modulo="⛽ Hidrocarburos",
+                        registro_id=id_a_mostrar,
+                        detalle_registro=det_elim_h,
+                        motivo=motivo_del,
+                        datos_respaldo=r_d.to_dict(),
+                        usuario=usr_act,
+                        nombre_usuario=st.session_state.get("nombre_completo", usr_act),
+                        rol_usuario=st.session_state.get("rol", "")
+                    )
+                    cur_del.execute("DELETE FROM hidrocarburos WHERE id = ?", (id_a_mostrar,))
+                    guardar_cambios_db(conn_del)
+                    cerrar_modal_hidro_cb()
+                    st.success("🗑️ Registro eliminado con éxito. El movimiento quedó registrado en el Historial de Auditoría.")
+                    st.rerun()
 
     if df_h.empty:
         st.warning("No se encontraron registros de movimientos de hidrocarburos.")
@@ -3511,6 +3763,41 @@ elif menu == "📋 Balances & Reportes de Hidrocarburos":
                                                 st.success("🎉 ¡Ingreso validado con éxito! La alerta se ha apagado.")
                                                 st.rerun()
 
+                                with st.popover("🗑️ Eliminar si está duplicado", use_container_width=True):
+                                    st.markdown(f"##### 🗑️ Eliminar Ingreso Pendiente #{p_id}")
+                                    st.warning("⚠️ Quedará asentado en el Historial de Auditoría con tu usuario, fecha, hora y motivo.")
+                                    with st.form(f"form_del_pend_{p_id}"):
+                                        mot_del_p = st.text_input("Motivo de eliminación (obligatorio):", placeholder="Ej: Ingreso duplicado", key=f"mot_del_p_{p_id}").strip()
+                                        pass_del_p = st.text_input("🔑 Tu contraseña para confirmar:", type="password", key=f"pass_del_p_{p_id}")
+                                        if st.form_submit_button("🗑️ Confirmar Eliminación", use_container_width=True):
+                                            usr_act_p = st.session_state.get("usuario", "")
+                                            if not mot_del_p:
+                                                st.error("⚠️ Indica el motivo de la eliminación.")
+                                            elif not verificar_password_usuario(usr_act_p, pass_del_p):
+                                                st.error("🔒 Contraseña incorrecta. No se eliminó el registro.")
+                                            else:
+                                                conn_dp = get_connection()
+                                                cur_dp = conn_dp.cursor()
+                                                det_elim_p = (
+                                                    f"Hidro #{p_id} ({f_vis}) - Ingreso de {float(r_pend['Cantidad']):,.1f} Lts de {r_pend['Producto']} "
+                                                    f"-> {r_pend['Destino']} (Pendiente Factura, cargado por {crea_vis})"
+                                                )
+                                                registrar_auditoria_eliminacion(
+                                                    cur_dp,
+                                                    modulo="⛽ Hidrocarburos",
+                                                    registro_id=p_id,
+                                                    detalle_registro=det_elim_p,
+                                                    motivo=mot_del_p,
+                                                    datos_respaldo=r_pend.to_dict(),
+                                                    usuario=usr_act_p,
+                                                    nombre_usuario=st.session_state.get("nombre_completo", usr_act_p),
+                                                    rol_usuario=st.session_state.get("rol", "")
+                                                )
+                                                cur_dp.execute("DELETE FROM hidrocarburos WHERE id = ?", (p_id,))
+                                                guardar_cambios_db(conn_dp)
+                                                st.success("🗑️ Ingreso duplicado eliminado y registrado en Auditoría.")
+                                                st.rerun()
+
             with subtab_val:
                 if df_validados.empty:
                     st.info("ℹ️ Aún no hay facturas validadas cargadas en el sistema. A medida que valides los ingresos pendientes de la otra pestaña, aparecerán registradas aquí.")
@@ -3643,9 +3930,9 @@ elif menu == "📋 Balances & Reportes de Hidrocarburos":
 
             # Selector directo para abrir la ventana flotante
             st.markdown("##### 🔍 Historial de Movimientos")
-            st.caption("💡 Haz clic en cualquier fila de la tabla o selecciona un movimiento de la lista para abrir directamente su ventana flotante con el detalle de la factura, destinatario, creador, hora y auditoría.")
+            st.caption("💡 Haz clic en cualquier fila de la tabla o selecciona un movimiento de la lista para abrir su ventana flotante y ver detalles, modificar o eliminar el registro (con contraseña y registro en auditoría).")
 
-            opciones_modal_h = ["-- Seleccionar registro para ver detalle y factura --"] + [
+            opciones_modal_h = ["-- Seleccionar registro para ver detalle, editar o eliminar --"] + [
                 f"ID {r['id']} | {formatear_fecha_visible(r['Fecha'])} | {r['Producto']} | {r['Movimiento']} ({r['Cantidad']} Lts) | {r['Destino']}"
                 + (f" ({str(r.get('Observaciones', '')).strip()})" if str(r.get('Observaciones', '')).strip() not in ("", "None", "nan") else "")
                 for _, r in df_mostrar.sort_values(by='id', ascending=False).iterrows()
@@ -4384,8 +4671,37 @@ elif menu == "⚙️ Datos Maestros & Gestión QR":
                 })
         except Exception as e:
             st.error(f"Error cargando auditoría de mantenimientos: {e}")
+
+        # 4. Eliminaciones de Registros (Trazabilidad Inmutable)
+        df_elim_aud = pd.DataFrame()
+        try:
+            df_elim_aud = pd.read_sql_query("""
+                SELECT id, FechaHora, Usuario, NombreUsuario, RolUsuario, Modulo, RegistroID, DetalleRegistro, Motivo, DatosRespaldo
+                FROM auditoria_eliminaciones
+                ORDER BY id DESC
+            """, conn)
+            for _, row in df_elim_aud.iterrows():
+                usr_elim_vis = row['NombreUsuario'] if row['NombreUsuario'] else (row['Usuario'] or "Desconocido")
+                rol_e = f" ({row['RolUsuario']})" if row['RolUsuario'] else ""
+                activity_data.append({
+                    "Fecha y Hora": row['FechaHora'] or "",
+                    "Usuario": usr_elim_vis,
+                    "Módulo": f"🗑️ Eliminación ({row['Modulo']})",
+                    "Detalle / Operación": f"ELIMINADO: {row['DetalleRegistro']}",
+                    "Historial de Modificaciones": f"Eliminado por {usr_elim_vis}{rol_e} | Motivo: {row['Motivo']}"
+                })
+        except Exception as e:
+            st.error(f"Error cargando auditoría de eliminaciones: {e}")
             
         conn.close()
+
+        if not df_elim_aud.empty:
+            with st.expander(f"🗑️ Registro de Eliminaciones Realizadas ({len(df_elim_aud)} movimiento(s))", expanded=True):
+                st.caption("Detalle completo de todos los registros eliminados por usuarios o administradores, incluyendo respaldo íntegro de los datos originales.")
+                df_elim_view = df_elim_aud[["FechaHora", "NombreUsuario", "Usuario", "RolUsuario", "Modulo", "RegistroID", "Motivo", "DetalleRegistro", "DatosRespaldo"]].copy()
+                df_elim_view.columns = ["Fecha y Hora", "Nombre", "Usuario", "Rol", "Módulo", "ID Eliminado", "Motivo", "Detalle del Registro", "Respaldo JSON Original"]
+                st.dataframe(df_elim_view, use_container_width=True, hide_index=True)
+            st.divider()
         
         if activity_data:
             df_aud = pd.DataFrame(activity_data)
@@ -4420,7 +4736,8 @@ elif menu == "📥 Exportación Global de Datos":
             "planificacion": "planificacion",
             "stock": "stock",
             "hidrocarburos": "hidrocarburos",
-            "controles_diarios": "controles_diarios"
+            "controles_diarios": "controles_diarios",
+            "auditoria_eliminaciones": "auditoria_eliminaciones"
         }
         
         tablas_dict = {}
